@@ -348,6 +348,7 @@ fn set_restrictive_permissions(path: &Path) -> Result<(), DbError> {
 }
 
 fn migrate(conn: &mut Connection) -> Result<(), DbError> {
+    let _ = conn.execute("ALTER TABLE provider_profiles ADD COLUMN encrypted_or_local_key TEXT", []);
     let user_version: i64 = conn.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
     if user_version >= CURRENT_SCHEMA_VERSION {
         return Ok(());

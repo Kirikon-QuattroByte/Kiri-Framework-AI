@@ -10,11 +10,24 @@ export function isVerificationCommand(command: string, args: string[]): boolean 
     || ["pytest", "vitest", "jest", "eslint", "tsc"].includes(name ?? "");
 }
 
+const FS_MUTATION_TOOLS = new Set(["fs.write", "fs.patch", "fs.mkdir", "fs.rename", "fs.delete"]);
+const FS_VERIFY_TOOLS = new Set(["fs.exists", "fs.stat", "fs.list", "fs.read", "fs.read_range"]);
+
+function hasFollowUpFsVerification(task: AgentTask): boolean {
+  let lastMutation = -1;
+  let lastVerify = -1;
+  task.observations.forEach((observation, index) => {
+    if (observation.status === "success" && FS_MUTATION_TOOLS.has(observation.tool)) lastMutation = index;
+    if (observation.status === "success" && FS_VERIFY_TOOLS.has(observation.tool)) lastVerify = index;
+  });
+  return lastMutation >= 0 && lastVerify > lastMutation;
+}
+
 export class CompletionGuard {
   evaluate(task: AgentTask): CompletionDecision {
     const reasons: string[] = [];
     const onlyMkdir = task.observations.length > 0 && task.observations.every((o) => o.tool === "fs.mkdir" && o.status === "success");
-    if (task.modifiedFiles.length > 0 && !onlyMkdir && task.verificationStatus !== "PASSED") reasons.push("Modified files require successful verification");
+    if (task.modifiedFiles.length > 0 && !onlyMkdir && !hasFollowUpFsVerification(task) && task.verificationStatus !== "PASSED") reasons.push("Modified files require successful verification");
     if (task.steps.some((step) => step.status === "PENDING" || step.status === "RUNNING")) reasons.push("A plan step is still unfinished");
     if (task.steps.some((step) => step.status === "FAILED" || step.status === "BLOCKED")) reasons.push("A required plan step remains unresolved");
     const lastObservation = task.observations.at(-1);

@@ -577,6 +577,7 @@ fn runtime_args(
         config.parallelism.to_string(),
         "--flash-attn".into(),
         "on".into(),
+        "--jinja".into(),
     ];
     if backend == RuntimeBackend::Cpu {
         args.extend(["--n-gpu-layers".into(), "0".into()]);
@@ -911,8 +912,9 @@ pub async fn local_runtime_test_capabilities(
             "messages": [{"role":"user","content":"Call square_number with number 12. Do not answer in text."}],
             "tools": [{"type":"function","function":{"name":"square_number","description":"Return the square of a number.","parameters":{"type":"object","properties":{"number":{"type":"number"}},"required":["number"],"additionalProperties":false}}}],
             "tool_choice": "required",
+            "chat_template_kwargs": {"enable_thinking": false},
             "temperature": 0,
-            "max_tokens": 128,
+            "max_tokens": 512,
             "stream": false
         }))
         .send()
@@ -960,25 +962,56 @@ fn command_line(program: &str, args: &[&str]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
-fn detect_hardware() -> HardwareProfile {
-    let cpu = read_first_matching("/proc/cpuinfo", "model name\t:")
-        .or_else(|| command_line("sysctl", &["-n", "machdep.cpu.brand_string"]));
-    let ram_bytes = fs::read_to_string("/proc/meminfo").ok().and_then(|text| {
-        text.lines().find_map(|line| {
-            line.strip_prefix("MemTotal:")
-                .and_then(|value| value.split_whitespace().next())
-                .and_then(|value| value.parse::<u64>().ok())
-                .map(|kb| kb * 1024)
-        })
-    });
-    let lspci = command_line("lspci", &[]).unwrap_or_default();
-    let gpu = lspci
-        .lines()
-        .find(|line| {
-            let lower = line.to_ascii_lowercase();
-            lower.contains("vga compatible controller") || lower.contains("3d controller")
-        })
+fn detect_windows_hardware() -> (Option<String>, Option<u64>, Option<String>) {
+    let script = "$cpu=(Get-CimInstance Win32_Processor | Select-Object -First 1 -ExpandProperty Name); $ram=(Get-CimInstance Win32_ComputerSystem | Select-Object -First 1 -ExpandProperty TotalPhysicalMemory); $gpu=(Get-CimInstance Win32_VideoController | Select-Object -ExpandProperty Name) -join '; '; \"$cpu`n$ram`n$gpu\"";
+    let output = command_line(
+        "powershell",
+        &["-NoProfile", "-NonInteractive", "-Command", script],
+    );
+    let Some(text) = output else {
+        return (None, None, None);
+    };
+    let mut lines = text.lines();
+    let cpu = lines
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .map(str::to_owned);
+    let ram = lines
+        .next()
+        .and_then(|s| s.trim().parse::<u64>().ok());
+    let gpu = lines
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    (cpu, ram, gpu)
+}
+
+fn detect_hardware() -> HardwareProfile {
+    let (cpu, ram_bytes, gpu) = if cfg!(windows) {
+        detect_windows_hardware()
+    } else {
+        let cpu = read_first_matching("/proc/cpuinfo", "model name\t:")
+            .or_else(|| command_line("sysctl", &["-n", "machdep.cpu.brand_string"]));
+        let ram_bytes = fs::read_to_string("/proc/meminfo").ok().and_then(|text| {
+            text.lines().find_map(|line| {
+                line.strip_prefix("MemTotal:")
+                    .and_then(|value| value.split_whitespace().next())
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .map(|kb| kb * 1024)
+            })
+        });
+        let lspci = command_line("lspci", &[]).unwrap_or_default();
+        let gpu = lspci
+            .lines()
+            .find(|line| {
+                let lower = line.to_ascii_lowercase();
+                lower.contains("vga compatible controller") || lower.contains("3d controller")
+            })
+            .map(str::to_owned);
+        (cpu, ram_bytes, gpu)
+    };
     let lower = gpu.as_deref().unwrap_or_default().to_ascii_lowercase();
     let has_nvidia = lower.contains("nvidia");
     let has_amd = lower.contains("amd") || lower.contains("radeon");
